@@ -5,7 +5,6 @@ import { env } from '@/env'
 import { createHash } from 'crypto'
 
 const NETWORK_PASSPHRASE = Networks.TESTNET
-const RPC_URL = 'https://soroban-testnet.stellar.org'
 const RPC_TIMEOUT_MS = 10_000
 
 // ---------------------------------------------------------------------------
@@ -60,7 +59,14 @@ function recordFailure(correlationId: string) {
   }
 }
 
-/** Wrap a promise with a timeout. Throws StellarTimeoutError on expiry. */
+/**
+ * Wrap a promise with a timeout.
+ *
+ * @param promise - The promise to race against the timeout.
+ * @param correlationId - Identifier used in the thrown error for tracing.
+ * @returns Resolves with the promise value if it settles before the timeout.
+ * @throws {StellarTimeoutError} If the promise does not settle within `RPC_TIMEOUT_MS`.
+ */
 async function withTimeout<T>(promise: Promise<T>, correlationId: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout>
   const timeout = new Promise<never>((_, reject) => {
@@ -76,7 +82,15 @@ async function withTimeout<T>(promise: Promise<T>, correlationId: string): Promi
   }
 }
 
-/** Execute an RPC call with timeout + circuit breaker. */
+/**
+ * Execute an RPC call with timeout and circuit-breaker protection.
+ *
+ * @param fn - Factory that returns the RPC promise to execute.
+ * @param correlationId - Identifier propagated to timeout errors and logs.
+ * @returns The resolved value of `fn()`.
+ * @throws {CircuitOpenError} When the circuit breaker is open.
+ * @throws {StellarTimeoutError} When the call exceeds `RPC_TIMEOUT_MS`.
+ */
 async function rpcCall<T>(fn: () => Promise<T>, correlationId: string): Promise<T> {
   checkCircuit()
   try {
@@ -91,11 +105,7 @@ async function rpcCall<T>(fn: () => Promise<T>, correlationId: string): Promise<
   }
 }
 
-/** Delays that grow as 1 s, 2 s, 4 s for attempts 1, 2, 3. */
-const BACKOFF_MS = [1_000, 2_000, 4_000]
-const MAX_RETRIES = 3
-
-/** Return a Soroban RPC server pointed at the testnet endpoint. */
+/** Return a Soroban RPC server pointed at the configured testnet endpoint. */
 function getServer() {
   return new SorobanRpc.Server(env.NEXT_PUBLIC_STELLAR_RPC_URL)
 }
@@ -117,7 +127,18 @@ async function submitTx(
 }
 
 /**
- * Anchor a reading hash in the audit_registry contract.
+ * Anchor a reading hash in the `audit_registry` Soroban contract.
+ *
+ * Derives a 32-byte nonce hash from `params.nonce` (SHA-256) and calls
+ * `audit_registry.anchor(reading_hash, nonce_hash)`. The nonce prevents
+ * duplicate anchors for the same reading hash.
+ *
+ * @param params.readingHash - 32-byte SHA-256 digest of the canonical reading.
+ * @param params.nonce - Optional idempotency nonce; hashed before submission.
+ * @param params.correlationId - Optional trace ID for logs and error messages.
+ * @returns Stellar transaction hash of the anchor transaction.
+ * @throws {CircuitOpenError} When the Stellar RPC circuit breaker is open.
+ * @throws {StellarTimeoutError} When an RPC call exceeds the timeout.
  */
 export async function anchorReading(params: {
   readingHash: Buffer
@@ -125,7 +146,7 @@ export async function anchorReading(params: {
   correlationId?: string
 }): Promise<string> {
   const correlationId = params.correlationId ?? crypto.randomUUID()
-  const minter = Keypair.fromSecret(env.MINTER_SECRET_KEY)
+  const minter = Keypair.fromSecret(env.MINTER_SECRET_KEY!)
   const server = getServer()
   const account = await rpcCall(() => server.getAccount(minter.publicKey()), correlationId)
   const contract = new Contract(env.NEXT_PUBLIC_AUDIT_REGISTRY_ID)
@@ -143,13 +164,22 @@ export async function anchorReading(params: {
   return submitTx(tx, minter, correlationId)
 }
 
-/** Retire energy certificates on-chain. */
+/**
+ * Retire energy certificates on-chain by calling `energy_token.retire`.
+ *
+ * @param ownerAddress - Stellar G-address of the certificate holder.
+ * @param kwh - Amount to retire in kilowatt-hours (converted to stroops internally).
+ * @param correlationId - Optional trace ID for logs and error messages.
+ * @returns Stellar transaction hash of the retire transaction.
+ * @throws {CircuitOpenError} When the Stellar RPC circuit breaker is open.
+ * @throws {StellarTimeoutError} When an RPC call exceeds the timeout.
+ */
 export async function retireCertificate(
   ownerAddress: string,
   kwh: number,
   correlationId = crypto.randomUUID()
 ): Promise<string> {
-  const minter = Keypair.fromSecret(env.MINTER_SECRET_KEY)
+  const minter = Keypair.fromSecret(env.MINTER_SECRET_KEY!)
   const server = getServer()
   const account = await rpcCall(() => server.getAccount(minter.publicKey()), correlationId)
   const contract = new Contract(env.NEXT_PUBLIC_ENERGY_TOKEN_ID)
@@ -201,13 +231,58 @@ export async function assertMintable(recipientAddress: string): Promise<void> {
   }
 }
 
-/** Mint energy certificates after a successful anchor. */
+/**
+ * Transfer energy certificates from one account to another via SEP-41 transfer.
+ *
+ * @param fromAddress - Stellar G-address of the current certificate holder.
+ * @param toAddress - Stellar G-address of the recipient.
+ * @param kwh - Amount to transfer in kilowatt-hours.
+ * @param correlationId - Optional trace ID for logs and error messages.
+ * @returns Stellar transaction hash of the transfer transaction.
+ */
+export async function transferCertificate(
+  fromAddress: string,
+  toAddress: string,
+  kwh: number,
+  correlationId = crypto.randomUUID()
+): Promise<string> {
+  const minter = Keypair.fromSecret(env.MINTER_SECRET_KEY!)
+  const server = getServer()
+  const account = await rpcCall(() => server.getAccount(minter.publicKey()), correlationId)
+  const contract = new Contract(env.NEXT_PUBLIC_ENERGY_TOKEN_ID)
+
+  const tx = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: NETWORK_PASSPHRASE })
+    .addOperation(contract.call(
+      'transfer',
+      addressToScVal(fromAddress),
+      addressToScVal(toAddress),
+      amountToScVal(kwhToStroops(kwh))
+    ))
+    .setTimeout(30)
+    .build()
+
+  return submitTx(tx, minter, correlationId)
+}
+
+/**
+ * Mint energy certificates after a successful anchor.
+ *
+ * Calls `energy_token.mint(recipient, amount_in_stroops)`. The recipient
+ * must have an established trustline — call `assertMintable` first if unsure.
+ *
+ * @param recipientAddress - Stellar G-address that will receive the tokens.
+ * @param kwh - Energy amount in kilowatt-hours (converted to stroops internally).
+ * @param correlationId - Optional trace ID for logs and error messages.
+ * @returns Stellar transaction hash of the mint transaction.
+ * @throws {CircuitOpenError} When the Stellar RPC circuit breaker is open.
+ * @throws {StellarTimeoutError} When an RPC call exceeds the timeout.
+ */
 export async function mintCertificates(
   recipientAddress: string,
   kwh: number,
   correlationId = crypto.randomUUID()
 ): Promise<string> {
-  const minter = Keypair.fromSecret(env.MINTER_SECRET_KEY)
+  const minter = Keypair.fromSecret(env.MINTER_SECRET_KEY!)
   const server = getServer()
   const account = await rpcCall(() => server.getAccount(minter.publicKey()), correlationId)
   const contract = new Contract(env.NEXT_PUBLIC_ENERGY_TOKEN_ID)
